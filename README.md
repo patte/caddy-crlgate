@@ -101,6 +101,12 @@ services:
 
 Rootful, with bind mounts under `/apps`. Caddy and VaulTLS share a network. Caddy serves the VaulTLS UI and reads VaulTLS's `ca/` and `crl/` directories read-only.
 
+First, build the Caddy image from a checkout of this repository:
+
+```sh
+sudo podman build -t localhost/caddy:latest .
+```
+
 `/etc/containers/systemd/caddy.network` (the apps behind Caddy join it too):
 
 ```ini
@@ -125,25 +131,6 @@ Environment=VAULTLS_URL=https://vaultls.example.com/
 WantedBy=multi-user.target
 ```
 
-`/etc/containers/systemd/caddy.build`:
-
-```ini
-[Build]
-ImageTag=localhost/caddy-crlgate
-File=/apps/caddy/Containerfile
-SetWorkingDirectory=/apps/caddy
-```
-
-`/apps/caddy/Containerfile`:
-
-```dockerfile
-FROM docker.io/library/caddy:2.11.9-builder AS builder
-RUN xcaddy build --with github.com/patte/caddy-crlgate@v0.1.0
-
-FROM docker.io/library/caddy:2.11.9
-COPY --from=builder /usr/bin/caddy /usr/bin/caddy
-```
-
 `/etc/containers/systemd/caddy.container`:
 
 ```ini
@@ -152,7 +139,7 @@ Description=Caddy
 
 [Container]
 ContainerName=caddy
-Image=caddy.build
+Image=localhost/caddy:latest
 Network=caddy.network
 PublishPort=80:80
 PublishPort=443:443
@@ -206,7 +193,7 @@ openssl rand -base64 32 | sudo podman secret create vaultls-api-secret -
 sudo systemctl daemon-reload
 ```
 
-1. Comment out the sites that `import mtls`, then run `sudo systemctl start vaultls caddy`. The first start builds the Caddy image, which takes a few minutes.
+1. Comment out the sites that `import mtls`, then run `sudo systemctl start vaultls caddy`.
 2. Set up VaulTLS at `https://vaultls.example.com`. This creates CA `1` and its two files.
 3. Uncomment those sites, then run `sudo systemctl restart caddy`.
 
