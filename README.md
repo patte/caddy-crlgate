@@ -29,7 +29,11 @@ The usual workarounds are all heavier than the problem:
 xcaddy build --with github.com/patte/caddy-crlgate
 ```
 
-You can also use the [Dockerfile](Dockerfile), which builds a Caddy image with the module included.
+You can also use the [Dockerfile](Dockerfile), which builds a Caddy image with the module included:
+
+```sh
+docker build -t localhost/caddy:latest .
+```
 
 ## Configure
 
@@ -61,7 +65,9 @@ VaulTLS keeps two public files per CA in its data directory (`/app/data`):
 
 `<id>` is the CA's ID in VaulTLS; the first CA is `1`. Mount only these two directories into Caddy, read-only. Caddy needs the CA file at startup, so set VaulTLS up before starting Caddy with this config.
 
-Docker Compose (needs Docker Engine 26 or later for volume `subpath`):
+### Docker Compose
+
+needs Docker Engine 26 or later for volume `subpath`:
 
 ```yaml
 services:
@@ -84,13 +90,109 @@ services:
         volume: { subpath: crl }
 ```
 
-Rootful Podman Quadlet. Podman 5.2 doesn't support volume subpaths, so bind-mount the volume's host path instead. `podman volume inspect systemd-vaultls --format '{{.Mountpoint}}'` shows the path.
+### Podman Quadlet
+
+Rootful, with bind mounts under `/apps`. Caddy and VaulTLS share a network. Caddy serves the VaulTLS UI and reads VaulTLS's `ca/` and `crl/` directories read-only.
+
+`/etc/containers/systemd/caddy.network` (the apps behind Caddy join it too):
 
 ```ini
-[Container]
-Volume=/var/lib/containers/storage/volumes/systemd-vaultls/_data/ca:/vaultls/ca:ro
-Volume=/var/lib/containers/storage/volumes/systemd-vaultls/_data/crl:/vaultls/crl:ro
+[Network]
 ```
+
+`/etc/containers/systemd/vaultls.container`. The data directory is labeled shared (`:z`) so that Caddy can read it on SELinux hosts:
+
+```ini
+[Unit]
+Description=VaulTLS
+
+[Container]
+ContainerName=vaultls
+Image=ghcr.io/7ritn/vaultls:v1.4.1
+Network=caddy.network
+Volume=/apps/vaultls/data:/app/data:z
+Secret=vaultls-api-secret,target=VAULTLS_API_SECRET
+Environment=VAULTLS_URL=https://vaultls.example.com/
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`/etc/containers/systemd/caddy.build`:
+
+```ini
+[Build]
+ImageTag=localhost/caddy-crlgate
+File=/apps/caddy/Containerfile
+SetWorkingDirectory=/apps/caddy
+```
+
+`/apps/caddy/Containerfile`:
+
+```dockerfile
+FROM docker.io/library/caddy:2.11.9-builder AS builder
+RUN xcaddy build --with github.com/patte/caddy-crlgate@v0.1.0
+
+FROM docker.io/library/caddy:2.11.9
+COPY --from=builder /usr/bin/caddy /usr/bin/caddy
+```
+
+`/etc/containers/systemd/caddy.container`:
+
+```ini
+[Unit]
+Description=Caddy
+
+[Container]
+ContainerName=caddy
+Image=caddy.build
+Network=caddy.network
+PublishPort=80:80
+PublishPort=443:443
+PublishPort=443:443/udp
+Volume=/apps/caddy/Caddyfile:/etc/caddy/Caddyfile:ro,Z
+Volume=/apps/caddy/data:/data:Z
+Volume=/apps/caddy/config:/config:Z
+Volume=/apps/vaultls/data/ca:/vaultls/ca:ro
+Volume=/apps/vaultls/data/crl:/vaultls/crl:ro
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`/apps/caddy/Caddyfile`:
+
+```caddyfile
+vaultls.example.com {
+	reverse_proxy vaultls:80
+}
+
+app.example.com {
+	tls {
+		client_auth {
+			mode require_and_verify
+			trust_pool file /vaultls/ca/ca-1.pem
+			verifier crlgate /vaultls/crl/crl-1.crl
+		}
+	}
+	respond "hello {tls_client_subject}"
+}
+```
+
+The first start takes two rounds, for two reasons:
+
+- VaulTLS creates `ca/` and `crl/` only during its setup, and Podman won't bind-mount directories that don't exist. So create them up front.
+- Caddy won't start while `ca-1.pem` is missing, but the VaulTLS setup page is served through Caddy. So start Caddy without the mTLS site first.
+
+```sh
+sudo mkdir -p /apps/caddy/data /apps/caddy/config /apps/vaultls/data/ca /apps/vaultls/data/crl
+openssl rand -base64 32 | sudo podman secret create vaultls-api-secret -
+sudo systemctl daemon-reload
+```
+
+1. Comment out the `app.example.com` block, then run `sudo systemctl start vaultls caddy`. The first start builds the Caddy image, which takes a few minutes.
+2. Set up VaulTLS at `https://vaultls.example.com`. This creates CA `1` and its two files.
+3. Uncomment the block, then run `sudo systemctl restart caddy`.
 
 ### Usage
 
