@@ -23,7 +23,10 @@ import (
 	"github.com/caddyserver/caddy/v2/caddyconfig"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	_ "github.com/caddyserver/caddy/v2/modules/standard"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type testCA struct {
@@ -151,6 +154,13 @@ func provision(t *testing.T, paths ...string) *Verifier {
 		t.Fatal(err)
 	}
 	return v
+}
+
+// observe captures the verifier's rejection logs, still logging them to t.
+func observe(v *Verifier) *observer.ObservedLogs {
+	core, logs := observer.New(zap.InfoLevel)
+	v.logger = zap.New(zapcore.NewTee(v.logger.Core(), core))
+	return logs
 }
 
 // chains verifies leaf like crypto/tls does for client certificates.
@@ -307,6 +317,7 @@ func TestIntermediates(t *testing.T) {
 	alice := intermediate.issue(t, "alice")
 	intermediate.writeCRL(t, intPath)
 	v := provision(t, intPath, rootPath)
+	logs := observe(v)
 	chain := chains(t, alice, []*testCA{root}, intermediate)
 
 	expect(t, v, chain, `no CRL covers certificate "CN=intermediate CA"`)
@@ -316,6 +327,17 @@ func TestIntermediates(t *testing.T) {
 
 	root.writeCRL(t, rootPath, intermediate.cert)
 	expect(t, v, chain, `certificate "CN=intermediate CA" (serial`)
+
+	// rejections over the intermediate name the client
+	rejections := logs.FilterMessageSnippet("rejected").All()
+	if len(rejections) != 2 {
+		t.Fatalf("want 2 rejections logged, got %d", len(rejections))
+	}
+	for _, entry := range rejections {
+		if client := entry.ContextMap()["client"]; client != "CN=alice" {
+			t.Errorf("%q logs client %v, want CN=alice", entry.Message, client)
+		}
+	}
 
 	// with the intermediate as trust anchor, only the leaf needs a CRL
 	expect(t, provision(t, intPath), chains(t, alice, []*testCA{intermediate}), "")
@@ -378,7 +400,13 @@ func TestAlternativeChains(t *testing.T) {
 		t.Fatalf("want 2 chains, got %d", len(aliceChains))
 	}
 	expect(t, v, aliceChains, "")
-	expect(t, v, chains(t, bob, roots, intermediate), "is revoked")
+
+	// both of bob's chains fail on him, reported once
+	bobChains := chains(t, bob, roots, intermediate)
+	expect(t, v, bobChains, "is revoked")
+	if err := v.VerifyClientCertificate(nil, bobChains); strings.Count(err.Error(), "is revoked") != 1 {
+		t.Errorf("want bob's revocation reported once, got %v", err)
+	}
 }
 
 func TestRequiresVerifiedChains(t *testing.T) {

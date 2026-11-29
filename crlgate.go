@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 
@@ -91,16 +92,21 @@ func (v *Verifier) VerifyClientCertificate(_ [][]byte, chains [][]*x509.Certific
 		if err == nil {
 			return nil
 		}
-		errs = append(errs, err)
+		// chains share the leaf, so they often fail alike
+		if !slices.ContainsFunc(errs, func(e error) bool { return e.Error() == err.Error() }) {
+			errs = append(errs, err)
+		}
 	}
 	err := errors.Join(errs...)
+	client := zap.String("client", chains[0][0].Subject.String())
 	if revoked, ok := errors.AsType[*revokedError](err); ok {
 		v.logger.Warn("rejected revoked certificate",
+			client,
 			zap.String("subject", revoked.cert.Subject.String()),
 			zap.String("serial", revoked.cert.SerialNumber.Text(16)),
 			zap.String("crl", revoked.crl))
 	} else {
-		v.logger.Error("rejected certificate", zap.Error(err))
+		v.logger.Error("rejected certificate", client, zap.Error(err))
 	}
 	return err
 }
