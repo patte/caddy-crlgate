@@ -84,9 +84,14 @@ func newCA(t *testing.T, cn string, parent *testCA) *testCA {
 
 func (ca *testCA) issue(t *testing.T, cn string) *x509.Certificate {
 	t.Helper()
+	return ca.issueSerial(t, cn, randomSerial(t))
+}
+
+func (ca *testCA) issueSerial(t *testing.T, cn string, serial *big.Int) *x509.Certificate {
+	t.Helper()
 	key := newKey(t)
 	return create(t, &x509.Certificate{
-		SerialNumber: randomSerial(t),
+		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: cn},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(24 * time.Hour),
@@ -266,10 +271,14 @@ func TestRejectsCRLNotSignedByIssuer(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "crl.crl")
 	ca := newCA(t, "client CA", nil)
 	impostor := newCA(t, "client CA", nil)
-	impostor.writeCRL(t, path)
+	ca.writeCRL(t, path)
 	v := provision(t, path)
+	chain := chains(t, ca.issue(t, "alice"), []*testCA{ca})
+	expect(t, v, chain, "")
 
-	expect(t, v, chains(t, ca.issue(t, "alice"), []*testCA{ca}), "not signed by the issuer")
+	impostor.writeCRL(t, path)
+	expect(t, v, chain, "not signed by the issuer")
+	expect(t, v, chain, "not signed by the issuer")
 }
 
 // A renewed CA can keep the name of its predecessor.
@@ -277,7 +286,9 @@ func TestSameNamedCAs(t *testing.T) {
 	dir := t.TempDir()
 	oldPath, newPath := filepath.Join(dir, "crl-1.crl"), filepath.Join(dir, "crl-2.crl")
 	original, renewed := newCA(t, "client CA", nil), newCA(t, "client CA", nil)
-	alice, bob := original.issue(t, "alice"), renewed.issue(t, "bob")
+	// and its serial numbers
+	serial := randomSerial(t)
+	alice, bob := original.issueSerial(t, "alice", serial), renewed.issueSerial(t, "bob", serial)
 	original.writeCRL(t, oldPath)
 	renewed.writeCRL(t, newPath, bob)
 	v := provision(t, oldPath, newPath)
@@ -285,6 +296,7 @@ func TestSameNamedCAs(t *testing.T) {
 
 	expect(t, v, chains(t, alice, roots), "")
 	expect(t, v, chains(t, bob, roots), "is revoked")
+	expect(t, v, chains(t, alice, roots), "")
 }
 
 func TestIntermediates(t *testing.T) {
