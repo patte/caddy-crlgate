@@ -23,6 +23,13 @@ The usual workarounds are all heavier than the problem:
 
 </details>
 
+## Caveats
+
+- **Open connections stay open.** Revocation is checked on new handshakes only, so existing HTTP/2 or WebSocket connections are not closed. Session resumption is not a bypass: Caddy runs verifiers on resumed connections and disables session tickets when client auth is configured.
+- **Brief false rejections are possible.** VaulTLS rewrites the CRL in place, not atomically. A handshake that lands mid-write is rejected, and the next one succeeds.
+- **The trust anchor isn't checked.** It is trusted as configured, so no CRL is consulted for it. That includes an intermediate you add to `trust_pool`: revoking it in its parent's CRL has no effect while it's trusted directly.
+- **Small, local CRLs only.** Files are read on every handshake. That suits a few KB from a local CA, not large public CRLs.
+
 ## Build
 
 ```sh
@@ -208,13 +215,6 @@ sudo systemctl daemon-reload
 1. **Add a device.** Create a client certificate in VaulTLS on the CA that Caddy trusts, and install the `.p12` on the device. It is accepted right away.
 2. **Cut a device off.** Click **Revoke** in VaulTLS. The device's next handshake is rejected.
 3. **Clean up (optional).** Delete the certificate after revoking it. Deleting alone does not revoke, by VaulTLS's design. Also, VaulTLS releases up to v1.4.1 leave deleted certificates out of the next CRL they write, which effectively un-revokes them. [#280](https://github.com/7ritn/VaulTLS/pull/280) fixes this but isn't released yet, so until it is, don't delete revoked certificates.
-
-## Caveats
-
-- **Open connections stay open.** Revocation is checked on new handshakes only, so existing HTTP/2 or WebSocket connections are not closed. Session resumption is not a bypass: Caddy runs verifiers on resumed connections and disables session tickets when client auth is configured.
-- **Brief false rejections are possible.** VaulTLS rewrites the CRL in place, not atomically. A handshake that lands mid-write is rejected, and the next one succeeds.
-- **The trust anchor isn't checked.** It is trusted as configured, so no CRL is consulted for it. That includes an intermediate you add to `trust_pool`: revoking it in its parent's CRL has no effect while it's trusted directly.
-- **Small, local CRLs only.** Files are read on every handshake. That suits a few KB from a local CA, not large public CRLs.
 
 ## Development
 
