@@ -2,42 +2,26 @@
 
 A Caddy client certificate verifier that rejects revoked certificates during the TLS handshake. It reads your CA's CRL file from disk on every handshake, so a revocation takes effect on the next connection: no reload, no polling, no sync job.
 
-## Motivation
+## How it works
 
-Caddy checks client certificates against a trust pool, but not for revocation. The usual workarounds are all heavier than the problem:
+Caddy checks client certificates against a trust pool, but not for revocation. Self-hosted CAs like [VaulTLS](https://github.com/7ritn/VaulTLS) already write a signed CRL to disk whenever you revoke a certificate. crlgate uses that file: new certificates work immediately because the CA is trusted, and revoked certificates fail their next handshake.
+
+On every handshake with a verified client chain, crlgate reads the configured CRL files (caching parsing by file content) and checks each certificate except the trust anchor. It uses CRLs matching the certificate's issuer name and signed by that issuer, rejecting the handshake if any lists the certificate's serial number.
+
+It **fails closed**: a certificate with no covering CRL is rejected, including when its issuer's CRL is missing, truncated or signed by someone else. Broken CRLs don't fail Caddy's config load, so other sites keep running. `NextUpdate` is ignored: the file is the issuer's live state, and VaulTLS only rewrites it on revocation, so that date is routinely in the past.
+
+crlgate **can only reject**. It runs after Go's `crypto/tls` verifies the client's chain against Caddy's `trust_pool`, including signatures, validity periods and client auth usage. A bug could let a revoked but otherwise valid certificate through or deny service (including by crashing Caddy), but cannot admit a certificate your CA didn't issue.
+
+<details>
+<summary>Alternative approaches</summary>
+
+The usual workarounds are all heavier than the problem:
 
 - **`verifier leaf` allowlist.** Some job has to export every active certificate and reload Caddy on each change, by polling or by watching the CA. With VaulTLS, that job also needs admin credentials and has to download every PKCS#12 bundle, private keys included, just to read the public certificates.
 - **HTTP-level checks** (`forward_auth`, header matching). A revoked client still completes the TLS handshake and reaches HTTP.
 - **General CRL/OCSP plugins.** These fetch over the network and handle caching and freshness, which is a lot more code to trust.
 
-Self-hosted CAs like [VaulTLS](https://github.com/7ritn/VaulTLS) already write a signed CRL to disk whenever you revoke a certificate. crlgate uses the CA for issuance and that file for revocation:
-
-- New certificates work immediately, because the CA is trusted.
-- Revoked certificates fail the handshake from the next connection on.
-- The handshake is the trigger, so there's no watcher or timer.
-
-## How it works
-
-On every handshake with a verified client chain, crlgate checks each certificate in the chain except the trust anchor:
-
-1. It reads the configured CRL files. Parsing is cached by file content.
-2. It uses the CRLs that are issued under the certificate's issuer name and signed by that issuer.
-3. It rejects the handshake if any of those CRLs lists the certificate's serial number.
-
-It **fails closed**. A certificate that no CRL covers is rejected, for example while its issuer's CRL file is missing, truncated or signed by someone else. A broken CRL never fails Caddy's config load, so other sites keep running.
-
-`NextUpdate` is ignored. The file is the issuer's live state, not a cached copy, and VaulTLS only rewrites its CRL when something is revoked, so its `NextUpdate` is routinely in the past.
-
-## Security model
-
-crlgate can only reject: Caddy calls it only after Go's `crypto/tls` has verified the client's chain against the `trust_pool`: signature, validity period and client auth usage. A certificate that fails that check aborts the handshake before crlgate runs.
-
-So the worst a bug in crlgate can do is:
-
-- let a revoked but otherwise valid certificate through, or
-- deny service, by rejecting valid certificates or crashing Caddy.
-
-It can never admit a certificate your CA didn't issue.
+</details>
 
 ## Build
 
@@ -75,7 +59,7 @@ VaulTLS keeps two public files per CA in its data directory (`/app/data`):
 - `ca/ca-<id>.pem`: the CA certificate.
 - `crl/crl-<id>.crl`: the CRL (DER), rewritten on every revocation.
 
-`<id>` is the CA's ID in VaulTLS; the first CA is `1`. Mount only these two directories into Caddy, read-only, and never the database. Caddy needs the CA file at startup, so set VaulTLS up before starting Caddy with this config.
+`<id>` is the CA's ID in VaulTLS; the first CA is `1`. Mount only these two directories into Caddy, read-only. Caddy needs the CA file at startup, so set VaulTLS up before starting Caddy with this config.
 
 Docker Compose (needs Docker Engine 26 or later for volume `subpath`):
 
