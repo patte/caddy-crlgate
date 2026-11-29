@@ -85,6 +85,14 @@ func newCA(t *testing.T, cn string, parent *testCA) *testCA {
 	return &testCA{cert: create(t, template, parentCert, key.Public(), parentKey), key: key}
 }
 
+// reissue returns a new certificate for the root ca, with its name and key.
+func (ca *testCA) reissue(t *testing.T) *testCA {
+	t.Helper()
+	template := *ca.cert
+	template.SerialNumber = randomSerial(t)
+	return &testCA{cert: create(t, &template, &template, ca.key.Public(), ca.key), key: ca.key}
+}
+
 func (ca *testCA) issue(t *testing.T, cn string) *x509.Certificate {
 	t.Helper()
 	return ca.issueSerial(t, cn, randomSerial(t))
@@ -307,6 +315,21 @@ func TestSameNamedCAs(t *testing.T) {
 	expect(t, v, chains(t, alice, roots), "")
 	expect(t, v, chains(t, bob, roots), "is revoked")
 	expect(t, v, chains(t, alice, roots), "")
+}
+
+// A CA re-issued with its key covers its predecessor's certificates too, so
+// any of its CRLs can revoke them.
+func TestReissuedCA(t *testing.T) {
+	dir := t.TempDir()
+	oldPath, newPath := filepath.Join(dir, "crl-1.crl"), filepath.Join(dir, "crl-2.crl")
+	original := newCA(t, "client CA", nil)
+	reissued := original.reissue(t)
+	alice := original.issue(t, "alice")
+	original.writeCRL(t, oldPath)
+	reissued.writeCRL(t, newPath, alice)
+	v := provision(t, oldPath, newPath)
+
+	expect(t, v, chains(t, alice, []*testCA{original, reissued}), "is revoked")
 }
 
 func TestIntermediates(t *testing.T) {
