@@ -1,0 +1,19 @@
+{
+	local_certs
+	skip_install_trust
+}
+
+app.test {
+	tls {
+		client_auth {
+			mode require_and_verify
+			trust_pool file /vaultls/ca/ca-1.pem
+			verifier crlgate /vaultls/crl/crl-1.crl
+		}
+	}
+	respond "hello {tls_client_subject}"
+}
+
+public.test {
+	respond "public"
+}

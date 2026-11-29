@@ -1,0 +1,428 @@
+package crlgate
+
+import (
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"math/big"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig"
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
+	_ "github.com/caddyserver/caddy/v2/modules/standard"
+	"go.uber.org/zap/zaptest"
+)
+
+type testCA struct {
+	cert *x509.Certificate
+	key  crypto.Signer
+}
+
+func newKey(t *testing.T) crypto.Signer {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func randomSerial(t *testing.T) *big.Int {
+	t.Helper()
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 127))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return serial
+}
+
+func create(t *testing.T, template, parent *x509.Certificate, pub crypto.PublicKey, signer crypto.Signer) *x509.Certificate {
+	t.Helper()
+	der, err := x509.CreateCertificate(rand.Reader, template, parent, pub, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert
+}
+
+// newCA creates a self-signed root if parent is nil, else an intermediate.
+func newCA(t *testing.T, cn string, parent *testCA) *testCA {
+	t.Helper()
+	key := newKey(t)
+	template := &x509.Certificate{
+		SerialNumber:          randomSerial(t),
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	parentCert, parentKey := template, key
+	if parent != nil {
+		parentCert, parentKey = parent.cert, parent.key
+	}
+	return &testCA{cert: create(t, template, parentCert, key.Public(), parentKey), key: key}
+}
+
+func (ca *testCA) issue(t *testing.T, cn string) *x509.Certificate {
+	t.Helper()
+	key := newKey(t)
+	return create(t, &x509.Certificate{
+		SerialNumber: randomSerial(t),
+		Subject:      pkix.Name{CommonName: cn},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}, ca.cert, key.Public(), ca.key)
+}
+
+var crlNumber int64
+
+// crl returns a DER CRL by ca listing revoked.
+func (ca *testCA) crl(t *testing.T, nextUpdate time.Time, revoked ...*x509.Certificate) []byte {
+	t.Helper()
+	crlNumber++
+	var entries []x509.RevocationListEntry
+	for _, cert := range revoked {
+		entries = append(entries, x509.RevocationListEntry{SerialNumber: cert.SerialNumber, RevocationTime: time.Now()})
+	}
+	der, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
+		Number:                    big.NewInt(crlNumber),
+		ThisUpdate:                nextUpdate.Add(-time.Hour),
+		NextUpdate:                nextUpdate,
+		RevokedCertificateEntries: entries,
+	}, ca.cert, ca.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return der
+}
+
+func (ca *testCA) writeCRL(t *testing.T, path string, revoked ...*x509.Certificate) {
+	t.Helper()
+	write(t, path, ca.crl(t, time.Now().Add(time.Hour), revoked...))
+}
+
+// write rewrites the file in place, as VaulTLS does.
+func write(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func provision(t *testing.T, paths ...string) *Verifier {
+	t.Helper()
+	v := &Verifier{CRLFiles: paths}
+	if err := v.setup(zaptest.NewLogger(t)); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+// chains verifies leaf like crypto/tls does for client certificates.
+func chains(t *testing.T, leaf *x509.Certificate, roots []*testCA, intermediates ...*testCA) [][]*x509.Certificate {
+	t.Helper()
+	opts := x509.VerifyOptions{
+		Roots:         x509.NewCertPool(),
+		Intermediates: x509.NewCertPool(),
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	for _, ca := range roots {
+		opts.Roots.AddCert(ca.cert)
+	}
+	for _, ca := range intermediates {
+		opts.Intermediates.AddCert(ca.cert)
+	}
+	chains, err := leaf.Verify(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return chains
+}
+
+func expect(t *testing.T, v *Verifier, chains [][]*x509.Certificate, wantErr string) {
+	t.Helper()
+	err := v.VerifyClientCertificate(nil, chains)
+	switch {
+	case wantErr == "" && err != nil:
+		t.Fatalf("want accepted, got %v", err)
+	case wantErr != "" && err == nil:
+		t.Fatalf("want rejected with %q, got accepted", wantErr)
+	case wantErr != "" && !strings.Contains(err.Error(), wantErr):
+		t.Fatalf("want error containing %q, got %v", wantErr, err)
+	}
+}
+
+func TestRevocation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "crl-1.crl")
+	ca := newCA(t, "client CA", nil)
+	alice, bob := ca.issue(t, "alice"), ca.issue(t, "bob")
+	ca.writeCRL(t, path)
+	v := provision(t, path)
+
+	expect(t, v, chains(t, alice, []*testCA{ca}), "")
+
+	ca.writeCRL(t, path, alice)
+	expect(t, v, chains(t, alice, []*testCA{ca}), "is revoked")
+	expect(t, v, chains(t, bob, []*testCA{ca}), "")
+
+	// the file is the truth, also when it shrinks
+	ca.writeCRL(t, path, bob)
+	expect(t, v, chains(t, alice, []*testCA{ca}), "")
+	expect(t, v, chains(t, bob, []*testCA{ca}), "is revoked")
+}
+
+func TestIgnoresNextUpdate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crl.crl")
+	ca := newCA(t, "client CA", nil)
+	alice, bob := ca.issue(t, "alice"), ca.issue(t, "bob")
+	write(t, path, ca.crl(t, time.Now().Add(-time.Hour), alice))
+	v := provision(t, path)
+
+	expect(t, v, chains(t, alice, []*testCA{ca}), "is revoked")
+	expect(t, v, chains(t, bob, []*testCA{ca}), "")
+}
+
+func TestPEM(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crl.pem")
+	ca := newCA(t, "client CA", nil)
+	alice := ca.issue(t, "alice")
+	der := ca.crl(t, time.Now().Add(time.Hour), alice)
+	write(t, path, pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: der}))
+	v := provision(t, path)
+
+	expect(t, v, chains(t, alice, []*testCA{ca}), "is revoked")
+
+	write(t, path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.cert.Raw}))
+	expect(t, v, chains(t, alice, []*testCA{ca}), `PEM block is "CERTIFICATE"`)
+}
+
+func TestFailsClosedOnUnusableFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crl.crl")
+	ca := newCA(t, "client CA", nil)
+	alice := ca.issue(t, "alice")
+	v := provision(t, path) // provisioning succeeds without the file
+
+	expect(t, v, chains(t, alice, []*testCA{ca}), "no such file")
+
+	ca.writeCRL(t, path)
+	expect(t, v, chains(t, alice, []*testCA{ca}), "")
+
+	// a reader can catch a non-atomic write half done
+	write(t, path, nil)
+	expect(t, v, chains(t, alice, []*testCA{ca}), "no CRL covers")
+	write(t, path, ca.crl(t, time.Now().Add(time.Hour))[:40])
+	expect(t, v, chains(t, alice, []*testCA{ca}), "no CRL covers")
+
+	ca.writeCRL(t, path)
+	expect(t, v, chains(t, alice, []*testCA{ca}), "")
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, v, chains(t, alice, []*testCA{ca}), "no such file")
+}
+
+func TestRejectsIssuerWithoutCRL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crl.crl")
+	ca, other := newCA(t, "client CA", nil), newCA(t, "other CA", nil)
+	ca.writeCRL(t, path)
+	v := provision(t, path)
+
+	expect(t, v, chains(t, other.issue(t, "mallory"), []*testCA{ca, other}), `issued by "CN=client CA"`)
+}
+
+func TestRejectsCRLNotSignedByIssuer(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crl.crl")
+	ca := newCA(t, "client CA", nil)
+	impostor := newCA(t, "client CA", nil)
+	impostor.writeCRL(t, path)
+	v := provision(t, path)
+
+	expect(t, v, chains(t, ca.issue(t, "alice"), []*testCA{ca}), "not signed by the issuer")
+}
+
+// A renewed CA can keep the name of its predecessor.
+func TestSameNamedCAs(t *testing.T) {
+	dir := t.TempDir()
+	oldPath, newPath := filepath.Join(dir, "crl-1.crl"), filepath.Join(dir, "crl-2.crl")
+	original, renewed := newCA(t, "client CA", nil), newCA(t, "client CA", nil)
+	alice, bob := original.issue(t, "alice"), renewed.issue(t, "bob")
+	original.writeCRL(t, oldPath)
+	renewed.writeCRL(t, newPath, bob)
+	v := provision(t, oldPath, newPath)
+	roots := []*testCA{original, renewed}
+
+	expect(t, v, chains(t, alice, roots), "")
+	expect(t, v, chains(t, bob, roots), "is revoked")
+}
+
+func TestIntermediates(t *testing.T) {
+	dir := t.TempDir()
+	rootPath, intPath := filepath.Join(dir, "root.crl"), filepath.Join(dir, "int.crl")
+	root := newCA(t, "root CA", nil)
+	intermediate := newCA(t, "intermediate CA", root)
+	alice := intermediate.issue(t, "alice")
+	intermediate.writeCRL(t, intPath)
+	v := provision(t, intPath, rootPath)
+	chain := chains(t, alice, []*testCA{root}, intermediate)
+
+	expect(t, v, chain, `no CRL covers certificate "CN=intermediate CA"`)
+
+	root.writeCRL(t, rootPath)
+	expect(t, v, chain, "")
+
+	root.writeCRL(t, rootPath, intermediate.cert)
+	expect(t, v, chain, `certificate "CN=intermediate CA" (serial`)
+
+	// with the intermediate as trust anchor, only the leaf needs a CRL
+	expect(t, provision(t, intPath), chains(t, alice, []*testCA{intermediate}), "")
+}
+
+func TestRequiresVerifiedChains(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crl.crl")
+	newCA(t, "client CA", nil).writeCRL(t, path)
+
+	expect(t, provision(t, path), nil, "no verified certificate chain")
+}
+
+func TestProvision(t *testing.T) {
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+	if err := (&Verifier{}).Provision(ctx); err == nil {
+		t.Fatal("want error without CRL files")
+	}
+	// a missing file must not fail the config load
+	missing := filepath.Join(t.TempDir(), "missing.crl")
+	if err := (&Verifier{CRLFiles: []string{missing}}).Provision(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConcurrentRewrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crl.crl")
+	ca := newCA(t, "client CA", nil)
+	alice, bob := ca.issue(t, "alice"), ca.issue(t, "bob")
+	empty := ca.crl(t, time.Now().Add(time.Hour))
+	revoked := ca.crl(t, time.Now().Add(time.Hour), alice)
+	write(t, path, revoked)
+	v := provision(t, path)
+	aliceChains, bobChains := chains(t, alice, []*testCA{ca}), chains(t, bob, []*testCA{ca})
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for range 8 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = v.VerifyClientCertificate(nil, aliceChains)
+					_ = v.VerifyClientCertificate(nil, bobChains)
+				}
+			}
+		})
+	}
+	for i := range 200 {
+		if i%2 == 0 {
+			write(t, path, empty)
+		} else {
+			write(t, path, revoked)
+		}
+	}
+	close(stop)
+	wg.Wait()
+
+	expect(t, v, aliceChains, "is revoked")
+	expect(t, v, bobChains, "")
+}
+
+func TestUnmarshalCaddyfile(t *testing.T) {
+	for _, tc := range []struct {
+		input   string
+		want    []string
+		wantErr bool
+	}{
+		{input: `crlgate /a.crl`, want: []string{"/a.crl"}},
+		{input: `crlgate /a.crl /b.crl`, want: []string{"/a.crl", "/b.crl"}},
+		{input: `crlgate`, wantErr: true},
+		{input: "crlgate /a.crl {\n\tfoo\n}", wantErr: true},
+	} {
+		var v Verifier
+		err := v.UnmarshalCaddyfile(caddyfile.NewTestDispenser(tc.input))
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("%q: want error", tc.input)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%q: %v", tc.input, err)
+		} else if strings.Join(v.CRLFiles, " ") != strings.Join(tc.want, " ") {
+			t.Errorf("%q: got %q, want %q", tc.input, v.CRLFiles, tc.want)
+		}
+	}
+}
+
+func TestCaddyfileAdapt(t *testing.T) {
+	adapted, _, err := caddyconfig.GetAdapter("caddyfile").Adapt([]byte(`
+		app.test {
+			tls {
+				client_auth {
+					trust_pool file /vaultls/ca/ca-1.pem
+					verifier crlgate /vaultls/crl/crl-1.crl
+				}
+			}
+		}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config struct {
+		Apps struct {
+			HTTP struct {
+				Servers map[string]struct {
+					TLSConnectionPolicies []struct {
+						ClientAuthentication struct {
+							Verifiers []json.RawMessage `json:"verifiers"`
+						} `json:"client_authentication"`
+					} `json:"tls_connection_policies"`
+				} `json:"servers"`
+			} `json:"http"`
+		} `json:"apps"`
+	}
+	if err := json.Unmarshal(adapted, &config); err != nil {
+		t.Fatal(err)
+	}
+	want := `{"crl_files":["/vaultls/crl/crl-1.crl"],"verifier":"crlgate"}`
+	for _, server := range config.Apps.HTTP.Servers {
+		for _, policy := range server.TLSConnectionPolicies {
+			for _, verifier := range policy.ClientAuthentication.Verifiers {
+				if string(verifier) == want {
+					return
+				}
+			}
+		}
+	}
+	t.Fatalf("verifier %s not in adapted config:\n%s", want, adapted)
+}

@@ -1,0 +1,222 @@
+// Package crlgate provides a Caddy TLS client authentication verifier that
+// rejects client certificates listed on CRL files, read from disk on every
+// handshake.
+package crlgate
+
+import (
+	"bytes"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+
+	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
+	"github.com/caddyserver/caddy/v2/modules/caddytls"
+	"go.uber.org/zap"
+)
+
+func init() {
+	caddy.RegisterModule(Verifier{})
+}
+
+// Verifier rejects client certificates that a CRL file lists as revoked.
+// The files are read on every handshake, so a CA rewriting its CRL takes
+// effect on the next connection, without a reload.
+//
+// Every certificate in a verified chain, except the trust anchor, must be
+// covered by one of the CRLs: issued under the name of the certificate's
+// issuer and signed by it. A certificate that no CRL covers is rejected; so
+// while the CRL of an issuer is missing or malformed, all its certificates
+// are rejected.
+//
+// NextUpdate is ignored: the files are the issuer's live state rather than a
+// cached copy, and some CAs (VaulTLS) only rewrite their CRL on revocation.
+type Verifier struct {
+	// Paths to CRL files, DER or PEM encoded.
+	CRLFiles []string `json:"crl_files,omitempty"`
+
+	crls   []*crlFile
+	logger *zap.Logger
+}
+
+// CaddyModule returns the Caddy module information.
+func (Verifier) CaddyModule() caddy.ModuleInfo {
+	return caddy.ModuleInfo{
+		ID:  "tls.client_auth.verifier.crlgate",
+		New: func() caddy.Module { return new(Verifier) },
+	}
+}
+
+// Provision sets up the verifier.
+func (v *Verifier) Provision(ctx caddy.Context) error {
+	return v.setup(ctx.Logger())
+}
+
+func (v *Verifier) setup(logger *zap.Logger) error {
+	v.logger = logger
+	if len(v.CRLFiles) == 0 {
+		return errors.New("at least one CRL file is required")
+	}
+	v.crls = make([]*crlFile, len(v.CRLFiles))
+	for i, path := range v.CRLFiles {
+		f := &crlFile{path: path, logger: v.logger}
+		// A CRL that doesn't load must not fail the config load, which would
+		// take down every site; its certificates are rejected until it loads.
+		f.mu.Lock()
+		f.refresh()
+		f.mu.Unlock()
+		v.crls[i] = f
+	}
+	return nil
+}
+
+// VerifyClientCertificate implements caddytls.ClientCertificateVerifier.
+func (v *Verifier) VerifyClientCertificate(_ [][]byte, chains [][]*x509.Certificate) error {
+	// CRL signatures can only be checked against issuers from a verified chain.
+	if len(chains) == 0 {
+		err := errors.New("crlgate: no verified certificate chain; client_auth needs a trust_pool")
+		v.logger.Error("rejected certificate", zap.Error(err))
+		return err
+	}
+	for _, chain := range chains {
+		for i := 0; i < len(chain)-1; i++ {
+			if err := v.check(chain[i], chain[i+1]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (v *Verifier) check(cert, issuer *x509.Certificate) error {
+	covered := false
+	var reasons []string
+	for _, f := range v.crls {
+		ok, revoked, reason := f.check(cert, issuer)
+		if revoked {
+			serial := cert.SerialNumber.Text(16)
+			v.logger.Warn("rejected revoked certificate",
+				zap.String("subject", cert.Subject.String()),
+				zap.String("serial", serial),
+				zap.String("crl", f.path))
+			return fmt.Errorf("crlgate: certificate %q (serial %s) is revoked", cert.Subject, serial)
+		}
+		if ok {
+			covered = true
+		} else {
+			reasons = append(reasons, f.path+": "+reason)
+		}
+	}
+	if !covered {
+		err := fmt.Errorf("crlgate: no CRL covers certificate %q issued by %q (%s)",
+			cert.Subject, cert.Issuer, strings.Join(reasons, "; "))
+		v.logger.Error("rejected certificate", zap.Error(err))
+		return err
+	}
+	return nil
+}
+
+// UnmarshalCaddyfile sets up the verifier from Caddyfile tokens. Syntax:
+//
+//	verifier crlgate <crl_files...>
+func (v *Verifier) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
+	d.Next() // module name
+	v.CRLFiles = append(v.CRLFiles, d.RemainingArgs()...)
+	if len(v.CRLFiles) == 0 {
+		return d.ArgErr()
+	}
+	if d.NextBlock(d.Nesting()) {
+		return d.Err("crlgate takes no block")
+	}
+	return nil
+}
+
+// crlFile is a CRL file whose parsed form is cached by content.
+type crlFile struct {
+	path   string
+	logger *zap.Logger
+
+	mu      sync.Mutex
+	raw     []byte // content the fields below derive from; nil if unreadable
+	err     error
+	list    *x509.RevocationList
+	revoked map[string]struct{} // decimal serial numbers
+	signer  []byte              // raw issuer certificate the signature verified against
+}
+
+// check reports whether the CRL covers cert, issued by issuer, and if so
+// whether it lists cert as revoked. reason tells why it doesn't cover.
+func (f *crlFile) check(cert, issuer *x509.Certificate) (covered, revoked bool, reason string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refresh()
+	switch {
+	case f.err != nil:
+		return false, false, f.err.Error()
+	case !bytes.Equal(f.list.RawIssuer, cert.RawIssuer):
+		return false, false, fmt.Sprintf("issued by %q", f.list.Issuer)
+	case !bytes.Equal(f.signer, issuer.Raw):
+		if err := f.list.CheckSignatureFrom(issuer); err != nil {
+			return false, false, "not signed by the issuer: " + err.Error()
+		}
+		f.signer = issuer.Raw
+	}
+	_, revoked = f.revoked[cert.SerialNumber.String()]
+	return true, revoked, ""
+}
+
+// refresh reads the file and parses it if its content changed. The caller
+// must hold f.mu.
+func (f *crlFile) refresh() {
+	raw, err := os.ReadFile(f.path)
+	if err == nil && f.raw != nil && bytes.Equal(raw, f.raw) {
+		return
+	}
+	var list *x509.RevocationList
+	if err == nil {
+		list, err = parseCRL(raw)
+	} else {
+		raw = nil
+	}
+	f.raw, f.list, f.revoked, f.signer = raw, list, nil, nil
+	if err != nil {
+		if f.err == nil || f.err.Error() != err.Error() {
+			f.logger.Error("CRL unusable, rejecting the certificates it would cover",
+				zap.String("path", f.path), zap.Error(err))
+		}
+		f.err = err
+		return
+	}
+	f.err = nil
+	f.revoked = make(map[string]struct{}, len(list.RevokedCertificateEntries))
+	for _, entry := range list.RevokedCertificateEntries {
+		f.revoked[entry.SerialNumber.String()] = struct{}{}
+	}
+	f.logger.Info("loaded CRL",
+		zap.String("path", f.path),
+		zap.String("issuer", list.Issuer.String()),
+		zap.Stringer("number", list.Number),
+		zap.Int("revoked", len(f.revoked)))
+}
+
+func parseCRL(raw []byte) (*x509.RevocationList, error) {
+	der := raw
+	if block, _ := pem.Decode(raw); block != nil {
+		if block.Type != "X509 CRL" {
+			return nil, fmt.Errorf("PEM block is %q, want \"X509 CRL\"", block.Type)
+		}
+		der = block.Bytes
+	}
+	return x509.ParseRevocationList(der)
+}
+
+// Interface guards
+var (
+	_ caddy.Provisioner                  = (*Verifier)(nil)
+	_ caddyfile.Unmarshaler              = (*Verifier)(nil)
+	_ caddytls.ClientCertificateVerifier = (*Verifier)(nil)
+)
