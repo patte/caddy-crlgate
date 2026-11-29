@@ -163,11 +163,7 @@ WantedBy=multi-user.target
 `/apps/caddy/Caddyfile`:
 
 ```caddyfile
-vaultls.example.com {
-	reverse_proxy vaultls:80
-}
-
-app.example.com {
+(mtls) {
 	tls {
 		client_auth {
 			mode require_and_verify
@@ -175,14 +171,27 @@ app.example.com {
 			verifier crlgate /vaultls/crl/crl-1.crl
 		}
 	}
+}
+
+vaultls.example.com {
+	reverse_proxy vaultls:80
+}
+
+app.example.com {
+	import mtls
 	respond "hello {tls_client_subject}"
+}
+
+files.example.com {
+	import mtls
+	reverse_proxy files:8080
 }
 ```
 
 The first start takes two rounds, for two reasons:
 
 - VaulTLS creates `ca/` and `crl/` only during its setup, and Podman won't bind-mount directories that don't exist. So create them up front.
-- Caddy won't start while `ca-1.pem` is missing, but the VaulTLS setup page is served through Caddy. So start Caddy without the mTLS site first.
+- Caddy won't start while `ca-1.pem` is missing, but the VaulTLS setup page is served through Caddy. So start Caddy without the mTLS sites first.
 
 ```sh
 sudo mkdir -p /apps/caddy/data /apps/caddy/config /apps/vaultls/data/ca /apps/vaultls/data/crl
@@ -190,9 +199,9 @@ openssl rand -base64 32 | sudo podman secret create vaultls-api-secret -
 sudo systemctl daemon-reload
 ```
 
-1. Comment out the `app.example.com` block, then run `sudo systemctl start vaultls caddy`. The first start builds the Caddy image, which takes a few minutes.
+1. Comment out the sites that `import mtls`, then run `sudo systemctl start vaultls caddy`. The first start builds the Caddy image, which takes a few minutes.
 2. Set up VaulTLS at `https://vaultls.example.com`. This creates CA `1` and its two files.
-3. Uncomment the block, then run `sudo systemctl restart caddy`.
+3. Uncomment those sites, then run `sudo systemctl restart caddy`.
 
 ### Usage
 
