@@ -43,5 +43,8 @@ logs=$(compose logs --no-color caddy)
 grep -q 'rejected revoked certificate.*CN=alice' <<<"$logs" ||
 	{ echo "no rejection of alice logged" >&2; exit 1; }
 echo "  ✓ rejections of revoked certificates are logged"
+! grep -E "can't watch|could go unnoticed" <<<"$logs" ||
+	{ echo "watch.test fell back to reading on every handshake" >&2; exit 1; }
+echo "  ✓ watch.test watched the CRL throughout"
 
 printf '\nPASS\n'

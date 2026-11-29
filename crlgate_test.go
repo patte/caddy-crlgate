@@ -11,11 +11,13 @@ import (
 	"encoding/asn1"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +25,7 @@ import (
 	"github.com/caddyserver/caddy/v2/caddyconfig"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	_ "github.com/caddyserver/caddy/v2/modules/standard"
+	"github.com/fsnotify/fsnotify"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest"
@@ -157,11 +160,46 @@ func write(t *testing.T, path string, data []byte) {
 
 func provision(t *testing.T, paths ...string) *Verifier {
 	t.Helper()
-	v := &Verifier{CRLFiles: paths}
+	return provisionVerifier(t, &Verifier{CRLFiles: paths})
+}
+
+func provisionWatching(t *testing.T, paths ...string) *Verifier {
+	t.Helper()
+	return provisionVerifier(t, &Verifier{CRLFiles: paths, Watch: true})
+}
+
+func provisionVerifier(t *testing.T, v *Verifier) *Verifier {
+	t.Helper()
 	if err := v.setup(zaptest.NewLogger(t)); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := v.Cleanup(); err != nil {
+			t.Error(err)
+		}
+	})
 	return v
+}
+
+func countReads(t *testing.T) *atomic.Int64 {
+	var reads atomic.Int64
+	readFile = func(name string) ([]byte, error) {
+		reads.Add(1)
+		return os.ReadFile(name)
+	}
+	t.Cleanup(func() { readFile = os.ReadFile })
+	return &reads
+}
+
+// onNextRead runs fn right after the next read of a CRL file.
+func onNextRead(t *testing.T, fn func()) {
+	readFile = func(name string) ([]byte, error) {
+		readFile = os.ReadFile
+		raw, err := os.ReadFile(name)
+		fn()
+		return raw, err
+	}
+	t.Cleanup(func() { readFile = os.ReadFile })
 }
 
 // observe captures the verifier's rejection logs, still logging them to t.
@@ -203,6 +241,18 @@ func expect(t *testing.T, v *Verifier, chains [][]*x509.Certificate, wantErr str
 	case wantErr != "" && !strings.Contains(err.Error(), wantErr):
 		t.Fatalf("want error containing %q, got %v", wantErr, err)
 	}
+}
+
+// eventually is expect for a change the watcher may not have seen yet.
+func eventually(t *testing.T, v *Verifier, chains [][]*x509.Certificate, wantErr string) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		err := v.VerifyClientCertificate(nil, chains)
+		if wantErr == "" && err == nil || wantErr != "" && err != nil && strings.Contains(err.Error(), wantErr) {
+			return
+		}
+	}
+	expect(t, v, chains, wantErr)
 }
 
 func TestRevocation(t *testing.T) {
@@ -453,13 +503,21 @@ func TestProvision(t *testing.T) {
 }
 
 func TestConcurrentRewrites(t *testing.T) {
+	for _, watch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("watch=%v", watch), func(t *testing.T) {
+			testConcurrentRewrites(t, watch)
+		})
+	}
+}
+
+func testConcurrentRewrites(t *testing.T, watch bool) {
 	path := filepath.Join(t.TempDir(), "crl.crl")
 	ca := newCA(t, "client CA", nil)
 	alice, bob := ca.issue(t, "alice"), ca.issue(t, "bob")
 	empty := ca.crl(t, time.Now().Add(time.Hour))
 	revoked := ca.crl(t, time.Now().Add(time.Hour), alice)
 	write(t, path, revoked)
-	v := provision(t, path)
+	v := provisionVerifier(t, &Verifier{CRLFiles: []string{path}, Watch: watch})
 	aliceChains, bobChains := chains(t, alice, []*testCA{ca}), chains(t, bob, []*testCA{ca})
 
 	var wg sync.WaitGroup
@@ -487,20 +545,188 @@ func TestConcurrentRewrites(t *testing.T) {
 	close(stop)
 	wg.Wait()
 
-	expect(t, v, aliceChains, "is revoked")
-	expect(t, v, bobChains, "")
+	eventually(t, v, aliceChains, "is revoked")
+	eventually(t, v, bobChains, "")
+}
+
+func TestWatch(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "crl.crl")
+	ca := newCA(t, "client CA", nil)
+	alice := ca.issue(t, "alice")
+	ca.writeCRL(t, path)
+	reads := countReads(t)
+	v := provisionWatching(t, path)
+	chain := chains(t, alice, []*testCA{ca})
+
+	for range 3 {
+		expect(t, v, chain, "")
+	}
+	if n := reads.Load(); n != 1 {
+		t.Fatalf("want the file read once, at setup, got %d reads", n)
+	}
+
+	ca.writeCRL(t, path, alice)
+	eventually(t, v, chain, "is revoked")
+	ca.writeCRL(t, path)
+	eventually(t, v, chain, "")
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, v, chain, "no such file")
+	ca.writeCRL(t, path)
+	eventually(t, v, chain, "")
+
+	// swapped in by a rename, as some CAs write their CRL
+	tmp := filepath.Join(dir, "crl.tmp")
+	ca.writeCRL(t, tmp, alice)
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, v, chain, "is revoked")
+}
+
+// Kubernetes mounts a ConfigMap as symlinks through ..data, which it swaps.
+func TestWatchSymlinkSwap(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "crl.crl")
+	ca := newCA(t, "client CA", nil)
+	alice := ca.issue(t, "alice")
+	for _, version := range []string{"v1", "v2"} {
+		if err := os.Mkdir(filepath.Join(dir, version), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ca.writeCRL(t, filepath.Join(dir, "v1", "crl.crl"))
+	ca.writeCRL(t, filepath.Join(dir, "v2", "crl.crl"), alice)
+	for link, target := range map[string]string{"..data": "v1", "crl.crl": "..data/crl.crl"} {
+		if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v := provisionWatching(t, path)
+	chain := chains(t, alice, []*testCA{ca})
+	expect(t, v, chain, "")
+
+	if err := os.Symlink("v2", filepath.Join(dir, "..data_tmp")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(dir, "..data_tmp"), filepath.Join(dir, "..data")); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, v, chain, "is revoked")
+}
+
+func TestWatchMissingDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "crl")
+	path := filepath.Join(dir, "crl.crl")
+	ca := newCA(t, "client CA", nil)
+	alice := ca.issue(t, "alice")
+	v := provisionWatching(t, path) // can't watch, so reads on every handshake
+	chain := chains(t, alice, []*testCA{ca})
+	expect(t, v, chain, "no such file")
+
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ca.writeCRL(t, path, alice)
+	expect(t, v, chain, "is revoked")
+}
+
+func TestWatchedDirectoryRemoved(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "crl")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "crl.crl")
+	ca := newCA(t, "client CA", nil)
+	alice := ca.issue(t, "alice")
+	ca.writeCRL(t, path)
+	v := provisionWatching(t, path)
+	chain := chains(t, alice, []*testCA{ca})
+	expect(t, v, chain, "")
+
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); v.crls[0].watched.Load(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("still trusting the watcher after its directory is gone")
+		}
+	}
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ca.writeCRL(t, path, alice)
+	expect(t, v, chain, "is revoked")
+}
+
+func TestWatchChangeDuringSetup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crl.crl")
+	ca := newCA(t, "client CA", nil)
+	alice := ca.issue(t, "alice")
+	ca.writeCRL(t, path)
+	onNextRead(t, func() { ca.writeCRL(t, path, alice) })
+	v := provisionWatching(t, path)
+
+	eventually(t, v, chains(t, alice, []*testCA{ca}), "is revoked")
+}
+
+func TestWatchChangeDuringRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crl.crl")
+	ca := newCA(t, "client CA", nil)
+	alice := ca.issue(t, "alice")
+	ca.writeCRL(t, path)
+	v := provision(t, path)
+	chain := chains(t, alice, []*testCA{ca})
+	// notified by hand, to land the notification while the file is read
+	f := v.crls[0]
+	f.watched.Store(true)
+	f.changed.Store(true)
+	onNextRead(t, func() {
+		ca.writeCRL(t, path, alice)
+		f.changed.Store(true)
+	})
+
+	expect(t, v, chain, "")
+	expect(t, v, chain, "is revoked")
+}
+
+func TestWatcherError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crl.crl")
+	newCA(t, "client CA", nil).writeCRL(t, path)
+	v := provisionWatching(t, path)
+	if !v.crls[0].watched.Load() {
+		t.Fatal("want the file watched")
+	}
+
+	errs, done := make(chan error), make(chan struct{})
+	go func() {
+		v.handleEvents(nil, errs)
+		close(done)
+	}()
+	errs <- fsnotify.ErrEventOverflow
+	close(errs)
+	<-done
+	if v.crls[0].watched.Load() {
+		t.Fatal("still trusting the watcher after it lost events")
+	}
 }
 
 func TestUnmarshalCaddyfile(t *testing.T) {
 	for _, tc := range []struct {
-		input   string
-		want    []string
-		wantErr bool
+		input     string
+		want      []string
+		wantWatch bool
+		wantErr   bool
 	}{
 		{input: `crlgate /a.crl`, want: []string{"/a.crl"}},
 		{input: `crlgate /a.crl /b.crl`, want: []string{"/a.crl", "/b.crl"}},
+		{input: "crlgate /a.crl {\n\twatch\n}", want: []string{"/a.crl"}, wantWatch: true},
 		{input: `crlgate`, wantErr: true},
 		{input: "crlgate /a.crl {\n\tfoo\n}", wantErr: true},
+		{input: "crlgate /a.crl {\n\twatch now\n}", wantErr: true},
 	} {
 		var v Verifier
 		err := v.UnmarshalCaddyfile(caddyfile.NewTestDispenser(tc.input))
@@ -512,8 +738,8 @@ func TestUnmarshalCaddyfile(t *testing.T) {
 		}
 		if err != nil {
 			t.Errorf("%q: %v", tc.input, err)
-		} else if strings.Join(v.CRLFiles, " ") != strings.Join(tc.want, " ") {
-			t.Errorf("%q: got %q, want %q", tc.input, v.CRLFiles, tc.want)
+		} else if strings.Join(v.CRLFiles, " ") != strings.Join(tc.want, " ") || v.Watch != tc.wantWatch {
+			t.Errorf("%q: got %q, watch %v, want %q, watch %v", tc.input, v.CRLFiles, v.Watch, tc.want, tc.wantWatch)
 		}
 	}
 }
@@ -523,8 +749,10 @@ func TestCaddyfileAdapt(t *testing.T) {
 		app.test {
 			tls {
 				client_auth {
+					verifier crlgate /vaultls/crl/crl-1.crl {
+						watch
+					}
 					trust_pool file /vaultls/ca/ca-1.pem
-					verifier crlgate /vaultls/crl/crl-1.crl
 				}
 			}
 		}`), nil)
@@ -547,7 +775,7 @@ func TestCaddyfileAdapt(t *testing.T) {
 	if err := json.Unmarshal(adapted, &config); err != nil {
 		t.Fatal(err)
 	}
-	want := `{"crl_files":["/vaultls/crl/crl-1.crl"],"verifier":"crlgate"}`
+	want := `{"crl_files":["/vaultls/crl/crl-1.crl"],"verifier":"crlgate","watch":true}`
 	for _, server := range config.Apps.HTTP.Servers {
 		for _, policy := range server.TLSConnectionPolicies {
 			for _, verifier := range policy.ClientAuthentication.Verifiers {

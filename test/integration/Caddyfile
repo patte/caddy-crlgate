@@ -14,6 +14,19 @@ app.test {
 	respond "hello {tls_client_subject}"
 }
 
+watch.test {
+	tls {
+		client_auth {
+			mode require_and_verify
+			trust_pool file /vaultls/ca/ca-1.pem
+			verifier crlgate /vaultls/crl/crl-1.crl {
+				watch
+			}
+		}
+	}
+	respond "hello {tls_client_subject}"
+}
+
 public.test {
 	respond "public"
 }
