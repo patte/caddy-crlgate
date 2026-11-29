@@ -350,6 +350,25 @@ func TestRejectsUnsupportedCriticalExtensions(t *testing.T) {
 	expect(t, v, chain, "")
 }
 
+// A trust anchor isn't subject to revocation, so with an intermediate trusted
+// too, the chain ending at it suffices.
+func TestAlternativeChains(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "int.crl")
+	root := newCA(t, "root CA", nil)
+	intermediate := newCA(t, "intermediate CA", root)
+	alice, bob := intermediate.issue(t, "alice"), intermediate.issue(t, "bob")
+	intermediate.writeCRL(t, path, bob)
+	v := provision(t, path)
+	roots := []*testCA{root, intermediate}
+
+	aliceChains := chains(t, alice, roots, intermediate)
+	if len(aliceChains) != 2 {
+		t.Fatalf("want 2 chains, got %d", len(aliceChains))
+	}
+	expect(t, v, aliceChains, "")
+	expect(t, v, chains(t, bob, roots, intermediate), "is revoked")
+}
+
 func TestRequiresVerifiedChains(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "crl.crl")
 	newCA(t, "client CA", nil).writeCRL(t, path)

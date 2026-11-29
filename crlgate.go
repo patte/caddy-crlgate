@@ -27,11 +27,11 @@ func init() {
 // The files are read on every handshake, so a CA rewriting its CRL takes
 // effect on the next connection, without a reload.
 //
-// Every certificate in a verified chain, except the trust anchor, must be
-// covered by one of the CRLs: issued under the name of the certificate's
-// issuer and signed by it. A certificate that no CRL covers is rejected; so
-// while the CRL of an issuer is missing, malformed or carries a critical
-// extension, all its certificates are rejected.
+// A client passes if one of its verified chains does: every certificate in
+// it, except the trust anchor, must be covered by one of the CRLs, issued
+// under the name of the certificate's issuer and signed by it, and not be
+// listed. While the CRL of an issuer is missing, malformed or carries a
+// critical extension, none of its certificates is covered.
 //
 // NextUpdate is ignored: the files are the issuer's live state rather than a
 // cached copy, and some CAs (VaulTLS) only rewrite their CRL on revocation.
@@ -82,11 +82,33 @@ func (v *Verifier) VerifyClientCertificate(_ [][]byte, chains [][]*x509.Certific
 		v.logger.Error("rejected certificate", zap.Error(err))
 		return err
 	}
+	// As in path validation, one passing chain suffices: a trust anchor isn't
+	// subject to revocation, so a chain ending at a trusted intermediate needn't
+	// pass the root's CRL.
+	var errs []error
 	for _, chain := range chains {
-		for i := 0; i < len(chain)-1; i++ {
-			if err := v.check(chain[i], chain[i+1]); err != nil {
-				return err
-			}
+		err := v.checkChain(chain)
+		if err == nil {
+			return nil
+		}
+		errs = append(errs, err)
+	}
+	err := errors.Join(errs...)
+	if revoked, ok := errors.AsType[*revokedError](err); ok {
+		v.logger.Warn("rejected revoked certificate",
+			zap.String("subject", revoked.cert.Subject.String()),
+			zap.String("serial", revoked.cert.SerialNumber.Text(16)),
+			zap.String("crl", revoked.crl))
+	} else {
+		v.logger.Error("rejected certificate", zap.Error(err))
+	}
+	return err
+}
+
+func (v *Verifier) checkChain(chain []*x509.Certificate) error {
+	for i := 0; i < len(chain)-1; i++ {
+		if err := v.check(chain[i], chain[i+1]); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -98,12 +120,7 @@ func (v *Verifier) check(cert, issuer *x509.Certificate) error {
 	for _, f := range v.crls {
 		ok, revoked, reason := f.check(cert, issuer)
 		if revoked {
-			serial := cert.SerialNumber.Text(16)
-			v.logger.Warn("rejected revoked certificate",
-				zap.String("subject", cert.Subject.String()),
-				zap.String("serial", serial),
-				zap.String("crl", f.path))
-			return fmt.Errorf("crlgate: certificate %q (serial %s) is revoked", cert.Subject, serial)
+			return &revokedError{cert: cert, crl: f.path}
 		}
 		if ok {
 			covered = true
@@ -112,12 +129,19 @@ func (v *Verifier) check(cert, issuer *x509.Certificate) error {
 		}
 	}
 	if !covered {
-		err := fmt.Errorf("crlgate: no CRL covers certificate %q issued by %q (%s)",
+		return fmt.Errorf("crlgate: no CRL covers certificate %q issued by %q (%s)",
 			cert.Subject, cert.Issuer, strings.Join(reasons, "; "))
-		v.logger.Error("rejected certificate", zap.Error(err))
-		return err
 	}
 	return nil
+}
+
+type revokedError struct {
+	cert *x509.Certificate
+	crl  string
+}
+
+func (e *revokedError) Error() string {
+	return fmt.Sprintf("crlgate: certificate %q (serial %s) is revoked", e.cert.Subject, e.cert.SerialNumber.Text(16))
 }
 
 // UnmarshalCaddyfile sets up the verifier from Caddyfile tokens. Syntax:
