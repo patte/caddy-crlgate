@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/json"
 	"encoding/pem"
 	"math/big"
@@ -99,17 +100,26 @@ var crlNumber int64
 // crl returns a DER CRL by ca listing revoked.
 func (ca *testCA) crl(t *testing.T, nextUpdate time.Time, revoked ...*x509.Certificate) []byte {
 	t.Helper()
-	crlNumber++
 	var entries []x509.RevocationListEntry
 	for _, cert := range revoked {
 		entries = append(entries, x509.RevocationListEntry{SerialNumber: cert.SerialNumber, RevocationTime: time.Now()})
 	}
-	der, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
-		Number:                    big.NewInt(crlNumber),
+	return ca.signCRL(t, &x509.RevocationList{
 		ThisUpdate:                nextUpdate.Add(-time.Hour),
 		NextUpdate:                nextUpdate,
 		RevokedCertificateEntries: entries,
-	}, ca.cert, ca.key)
+	})
+}
+
+// signCRL signs template, valid for an hour unless it sets the dates.
+func (ca *testCA) signCRL(t *testing.T, template *x509.RevocationList) []byte {
+	t.Helper()
+	crlNumber++
+	template.Number = big.NewInt(crlNumber)
+	if template.NextUpdate.IsZero() {
+		template.ThisUpdate, template.NextUpdate = time.Now().Add(-time.Minute), time.Now().Add(time.Hour)
+	}
+	der, err := x509.CreateRevocationList(rand.Reader, template, ca.cert, ca.key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,6 +307,47 @@ func TestIntermediates(t *testing.T) {
 
 	// with the intermediate as trust anchor, only the leaf needs a CRL
 	expect(t, provision(t, intPath), chains(t, alice, []*testCA{intermediate}), "")
+}
+
+func TestRejectsUnsupportedCriticalExtensions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crl.crl")
+	ca := newCA(t, "client CA", nil)
+	alice := ca.issue(t, "alice")
+	ca.writeCRL(t, path, alice)
+	v := provision(t, path)
+	chain := chains(t, alice, []*testCA{ca})
+	expect(t, v, chain, "is revoked")
+
+	for _, tc := range []struct {
+		name string
+		crl  x509.RevocationList
+	}{
+		{"delta CRL", x509.RevocationList{ExtraExtensions: []pkix.Extension{{
+			Id: asn1.ObjectIdentifier{2, 5, 29, 27}, Critical: true,
+			Value: []byte{0x02, 0x01, 0x01}, // base CRL number 1
+		}}}},
+		{"CA certificates only", x509.RevocationList{ExtraExtensions: []pkix.Extension{{
+			Id: asn1.ObjectIdentifier{2, 5, 29, 28}, Critical: true,
+			Value: []byte{0x30, 0x03, 0x82, 0x01, 0xff}, // issuing distribution point, onlyContainsCACerts
+		}}}},
+		{"entry of another issuer", x509.RevocationList{RevokedCertificateEntries: []x509.RevocationListEntry{{
+			SerialNumber: big.NewInt(1), RevocationTime: time.Now(),
+			ExtraExtensions: []pkix.Extension{{
+				Id: asn1.ObjectIdentifier{2, 5, 29, 29}, Critical: true,
+				Value: []byte{0x30, 0x00}, // certificate issuer
+			}},
+		}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			write(t, path, ca.signCRL(t, &tc.crl))
+			expect(t, v, chain, "unsupported critical extension")
+		})
+	}
+
+	write(t, path, ca.signCRL(t, &x509.RevocationList{ExtraExtensions: []pkix.Extension{{
+		Id: asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 99999, 1}, Value: []byte{0x05, 0x00},
+	}}}))
+	expect(t, v, chain, "")
 }
 
 func TestRequiresVerifiedChains(t *testing.T) {

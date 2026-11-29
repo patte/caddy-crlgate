@@ -8,7 +8,7 @@ Caddy checks client certificates against a trust pool, but not for revocation. S
 
 On every handshake with a verified client chain, crlgate reads the configured CRL files (caching parsing by file content) and checks each certificate except the trust anchor. It uses CRLs matching the certificate's issuer name and signed by that issuer, rejecting the handshake if any lists the certificate's serial number.
 
-It **fails closed**: a certificate with no covering CRL is rejected, including when its issuer's CRL is missing, truncated or signed by someone else. Broken CRLs don't fail Caddy's config load, so other sites keep running. `NextUpdate` is ignored: the file is the issuer's live state, and VaulTLS only rewrites it on revocation, so that date is routinely in the past.
+It **fails closed**: a certificate with no covering CRL is rejected, including when its issuer's CRL is missing, truncated, signed by someone else, or carries a critical extension. Critical extensions (delta CRLs, issuing distribution points, indirect entries) can narrow what a CRL covers, and crlgate doesn't support them. Broken CRLs don't fail Caddy's config load, so other sites keep running. `NextUpdate` is ignored: the file is the issuer's live state, and VaulTLS only rewrites it on revocation, so that date is routinely in the past.
 
 crlgate **can only reject**. It runs after Go's `crypto/tls` verifies the client's chain against Caddy's `trust_pool`, including signatures, validity periods and client auth usage. A bug could let a revoked but otherwise valid certificate through or deny service (including by crashing Caddy), but cannot admit a certificate your CA didn't issue.
 

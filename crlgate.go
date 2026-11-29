@@ -30,8 +30,8 @@ func init() {
 // Every certificate in a verified chain, except the trust anchor, must be
 // covered by one of the CRLs: issued under the name of the certificate's
 // issuer and signed by it. A certificate that no CRL covers is rejected; so
-// while the CRL of an issuer is missing or malformed, all its certificates
-// are rejected.
+// while the CRL of an issuer is missing, malformed or carries a critical
+// extension, all its certificates are rejected.
 //
 // NextUpdate is ignored: the files are the issuer's live state rather than a
 // cached copy, and some CAs (VaulTLS) only rewrite their CRL on revocation.
@@ -211,7 +211,26 @@ func parseCRL(raw []byte) (*x509.RevocationList, error) {
 		}
 		der = block.Bytes
 	}
-	return x509.ParseRevocationList(der)
+	list, err := x509.ParseRevocationList(der)
+	if err != nil {
+		return nil, err
+	}
+	// Critical extensions can narrow what a CRL covers (delta CRLs, issuing
+	// distribution points, entries of other issuers), and none is supported.
+	for _, ext := range list.Extensions {
+		if ext.Critical {
+			return nil, fmt.Errorf("unsupported critical extension %v", ext.Id)
+		}
+	}
+	for _, entry := range list.RevokedCertificateEntries {
+		for _, ext := range entry.Extensions {
+			if ext.Critical {
+				return nil, fmt.Errorf("unsupported critical extension %v in the entry for serial %s",
+					ext.Id, entry.SerialNumber.Text(16))
+			}
+		}
+	}
+	return list, nil
 }
 
 // Interface guards
