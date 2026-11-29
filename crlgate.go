@@ -1,6 +1,6 @@
 // Package crlgate provides a Caddy TLS client authentication verifier that
 // rejects client certificates listed on CRL files, read from disk on every
-// handshake.
+// handshake or, when watched, after they change.
 package crlgate
 
 import (
@@ -10,13 +10,16 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddytls"
+	"github.com/fsnotify/fsnotify"
 	"go.uber.org/zap"
 )
 
@@ -25,8 +28,9 @@ func init() {
 }
 
 // Verifier rejects client certificates that a CRL file lists as revoked.
-// The files are read on every handshake, so a CA rewriting its CRL takes
-// effect on the next connection, without a reload.
+// The files are read on every handshake, or with Watch after a change
+// notification, so a CA rewriting its CRL takes effect on the next
+// connection, without a reload.
 //
 // A client passes if one of its verified chains does: every certificate in
 // it, except the trust anchor, must be covered by one of the CRLs, issued
@@ -40,8 +44,14 @@ type Verifier struct {
 	// Paths to CRL files, DER or PEM encoded.
 	CRLFiles []string `json:"crl_files,omitempty"`
 
-	crls   []*crlFile
-	logger *zap.Logger
+	// Watch reads a CRL file only after a filesystem notification reports a
+	// change in its directory, rather than on every handshake. Changes made
+	// from another machine, such as over NFS, don't notify.
+	Watch bool `json:"watch,omitempty"`
+
+	crls    []*crlFile
+	watcher *fsnotify.Watcher
+	logger  *zap.Logger
 }
 
 // CaddyModule returns the Caddy module information.
@@ -64,15 +74,91 @@ func (v *Verifier) setup(logger *zap.Logger) error {
 	}
 	v.crls = make([]*crlFile, len(v.CRLFiles))
 	for i, path := range v.CRLFiles {
-		f := &crlFile{path: path, logger: v.logger}
+		v.crls[i] = &crlFile{path: path, dir: filepath.Dir(path), logger: v.logger}
+	}
+	if v.Watch {
+		// before the first read, so that no change slips in between
+		if err := v.watch(); err != nil {
+			v.logger.Warn("can't watch the CRL files, reading them on every handshake", zap.Error(err))
+		}
+	}
+	for _, f := range v.crls {
 		// A CRL that doesn't load must not fail the config load, which would
 		// take down every site; its certificates are rejected until it loads.
 		f.mu.Lock()
 		f.refresh()
 		f.mu.Unlock()
-		v.crls[i] = f
 	}
 	return nil
+}
+
+func (v *Verifier) watch() error {
+	w, err := fsnotify.NewWatcher()
+	if err != nil {
+		return err
+	}
+	for _, f := range v.crls {
+		if err := w.Add(f.dir); err != nil {
+			w.Close()
+			return err
+		}
+	}
+	v.watcher = w
+	for _, f := range v.crls {
+		f.watched.Store(true)
+	}
+	go v.handleEvents(w.Events, w.Errors)
+	return nil
+}
+
+func (v *Verifier) handleEvents(events <-chan fsnotify.Event, errs <-chan error) {
+	for {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				return
+			}
+			for _, f := range v.crls {
+				if ev.Name == f.dir && ev.Has(fsnotify.Remove|fsnotify.Rename) {
+					v.unwatch(fmt.Errorf("watched directory %s is gone", f.dir))
+				}
+				// any change in the directory, also to a symlink the path
+				// resolves through
+				if filepath.Dir(ev.Name) == f.dir {
+					f.changed.Store(true)
+				}
+			}
+		case err, ok := <-errs:
+			if !ok {
+				return
+			}
+			v.unwatch(err)
+		}
+	}
+}
+
+// unwatch goes back to reading the files on every handshake.
+func (v *Verifier) unwatch(reason error) {
+	watched := false
+	for _, f := range v.crls {
+		watched = f.watched.Swap(false) || watched
+	}
+	if watched {
+		v.logger.Error("CRL changes could go unnoticed, reading the CRL files on every handshake",
+			zap.Error(reason))
+	}
+}
+
+// Cleanup stops watching.
+func (v *Verifier) Cleanup() error {
+	if v.watcher == nil {
+		return nil
+	}
+	// handshakes still in flight read the files themselves
+	for _, f := range v.crls {
+		f.watched.Store(false)
+	}
+	return v.watcher.Close()
 }
 
 // VerifyClientCertificate implements caddytls.ClientCertificateVerifier.
@@ -152,23 +238,36 @@ func (e *revokedError) Error() string {
 
 // UnmarshalCaddyfile sets up the verifier from Caddyfile tokens. Syntax:
 //
-//	verifier crlgate <crl_files...>
+//	verifier crlgate <crl_files...> {
+//		watch
+//	}
 func (v *Verifier) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	d.Next() // module name
 	v.CRLFiles = append(v.CRLFiles, d.RemainingArgs()...)
 	if len(v.CRLFiles) == 0 {
 		return d.ArgErr()
 	}
-	if d.NextBlock(d.Nesting()) {
-		return d.Err("crlgate takes no block")
+	for nesting := d.Nesting(); d.NextBlock(nesting); {
+		switch d.Val() {
+		case "watch":
+			if d.NextArg() {
+				return d.ArgErr()
+			}
+			v.Watch = true
+		default:
+			return d.Errf("unrecognized subdirective %q", d.Val())
+		}
 	}
 	return nil
 }
 
 // crlFile is a CRL file whose parsed form is cached by content.
 type crlFile struct {
-	path   string
-	logger *zap.Logger
+	path    string
+	dir     string
+	logger  *zap.Logger
+	watched atomic.Bool // changes to dir notify
+	changed atomic.Bool // set by those notifications
 
 	mu      sync.Mutex
 	raw     []byte // content the fields below derive from; nil if unreadable
@@ -179,11 +278,15 @@ type crlFile struct {
 }
 
 // check reports whether the CRL covers cert, issued by issuer, and if so
-// whether it lists cert as revoked. reason tells why it doesn't cover.
+// whether it lists cert as revoked. reason tells why it doesn't cover. A
+// watched file is read only after a change notification.
 func (f *crlFile) check(cert, issuer *x509.Certificate) (covered, revoked bool, reason string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.refresh()
+	// cleared before reading, so that a change during the read sets it again
+	if f.changed.Swap(false) || !f.watched.Load() {
+		f.refresh()
+	}
 	switch {
 	case f.err != nil:
 		return false, false, f.err.Error()
@@ -202,7 +305,7 @@ func (f *crlFile) check(cert, issuer *x509.Certificate) (covered, revoked bool, 
 // refresh reads the file and parses it if its content changed. The caller
 // must hold f.mu.
 func (f *crlFile) refresh() {
-	raw, err := os.ReadFile(f.path)
+	raw, err := readFile(f.path)
 	if err == nil && f.raw != nil && bytes.Equal(raw, f.raw) {
 		return
 	}
@@ -232,6 +335,9 @@ func (f *crlFile) refresh() {
 		zap.Stringer("number", list.Number),
 		zap.Int("revoked", len(f.revoked)))
 }
+
+// readFile is os.ReadFile, swapped in tests to count reads.
+var readFile = os.ReadFile
 
 func parseCRL(raw []byte) (*x509.RevocationList, error) {
 	der := raw
@@ -266,6 +372,7 @@ func parseCRL(raw []byte) (*x509.RevocationList, error) {
 // Interface guards
 var (
 	_ caddy.Provisioner                  = (*Verifier)(nil)
+	_ caddy.CleanerUpper                 = (*Verifier)(nil)
 	_ caddyfile.Unmarshaler              = (*Verifier)(nil)
 	_ caddytls.ClientCertificateVerifier = (*Verifier)(nil)
 )
