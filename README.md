@@ -28,6 +28,17 @@ It **fails closed**. A certificate that no CRL covers is rejected, for example w
 
 `NextUpdate` is ignored. The file is the issuer's live state, not a cached copy, and VaulTLS only rewrites its CRL when something is revoked, so its `NextUpdate` is routinely in the past.
 
+## Security model
+
+crlgate can only reject: Caddy calls it only after Go's `crypto/tls` has verified the client's chain against the `trust_pool`: signature, validity period and client auth usage. A certificate that fails that check aborts the handshake before crlgate runs.
+
+So the worst a bug in crlgate can do is:
+
+- let a revoked but otherwise valid certificate through, or
+- deny service, by rejecting valid certificates or crashing Caddy.
+
+It can never admit a certificate your CA didn't issue.
+
 ## Build
 
 ```sh
@@ -54,7 +65,7 @@ app.example.com {
 `verifier crlgate` accepts several files, e.g. for a root and an intermediate CA, or for a renewed CA alongside its predecessor. Each file can be DER or PEM. In JSON:
 
 ```json
-{"verifier": "crlgate", "crl_files": ["/vaultls/crl/crl-1.crl"]}
+{ "verifier": "crlgate", "crl_files": ["/vaultls/crl/crl-1.crl"] }
 ```
 
 ## With VaulTLS
@@ -81,12 +92,12 @@ services:
         source: vaultls-data
         target: /vaultls/ca
         read_only: true
-        volume: {subpath: ca}
+        volume: { subpath: ca }
       - type: volume
         source: vaultls-data
         target: /vaultls/crl
         read_only: true
-        volume: {subpath: crl}
+        volume: { subpath: crl }
 ```
 
 Rootful Podman Quadlet. Podman 5.2 doesn't support volume subpaths, so bind-mount the volume's host path instead. `podman volume inspect systemd-vaultls --format '{{.Mountpoint}}'` shows the path.
