@@ -6,6 +6,8 @@ package crlgate
 import (
 	"bytes"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -176,6 +178,7 @@ type crlFile struct {
 	list    *x509.RevocationList
 	revoked map[string]struct{} // decimal serial numbers
 	signer  []byte              // raw issuer certificate the signature verified against
+	idpURIs []string            // distribution point URIs the CRL's IDP extension names
 }
 
 // check reports whether the CRL covers cert, issued by issuer, and if so
@@ -189,14 +192,35 @@ func (f *crlFile) check(cert, issuer *x509.Certificate) (covered, revoked bool, 
 		return false, false, f.err.Error()
 	case !bytes.Equal(f.list.RawIssuer, cert.RawIssuer):
 		return false, false, fmt.Sprintf("issued by %q", f.list.Issuer)
-	case !bytes.Equal(f.signer, issuer.Raw):
+	}
+	if !bytes.Equal(f.signer, issuer.Raw) {
 		if err := f.list.CheckSignatureFrom(issuer); err != nil {
 			return false, false, "not signed by the issuer: " + err.Error()
 		}
 		f.signer = issuer.Raw
 	}
+	if !f.idpCovers(cert) {
+		return false, false, fmt.Sprintf("not covered by the issuing distribution point %q", strings.Join(f.idpURIs, ", "))
+	}
 	_, revoked = f.revoked[cert.SerialNumber.String()]
 	return true, revoked, ""
+}
+
+// idpCovers reports whether cert satisfies the CRL's issuing distribution
+// point, if it carries one. A CRL with an IDP only covers certificates whose
+// own CRL distribution points name one of the IDP's URIs (RFC 5280 6.3.3(b),
+// the intersection CryptoAPI enforces); without an IDP the CRL covers all
+// certificates of its issuer.
+func (f *crlFile) idpCovers(cert *x509.Certificate) bool {
+	if len(f.idpURIs) == 0 {
+		return true
+	}
+	for _, uri := range cert.CRLDistributionPoints {
+		if slices.Contains(f.idpURIs, uri) {
+			return true
+		}
+	}
+	return false
 }
 
 // refresh reads the file and parses it if its content changed. The caller
@@ -207,12 +231,13 @@ func (f *crlFile) refresh() {
 		return
 	}
 	var list *x509.RevocationList
+	var idpURIs []string
 	if err == nil {
-		list, err = parseCRL(raw)
+		list, idpURIs, err = parseCRL(raw)
 	} else {
 		raw = nil
 	}
-	f.raw, f.list, f.revoked, f.signer = raw, list, nil, nil
+	f.raw, f.list, f.revoked, f.signer, f.idpURIs = raw, list, nil, nil, idpURIs
 	if err != nil {
 		if f.err == nil || f.err.Error() != err.Error() {
 			f.logger.Error("CRL unusable, rejecting the certificates it would cover",
@@ -233,34 +258,116 @@ func (f *crlFile) refresh() {
 		zap.Int("revoked", len(f.revoked)))
 }
 
-func parseCRL(raw []byte) (*x509.RevocationList, error) {
+// oidExtensionIssuingDistributionPoint is the issuing distribution point
+// extension (RFC 5280 5.2.5), 2.5.29.28.
+var oidExtensionIssuingDistributionPoint = asn1.ObjectIdentifier{2, 5, 29, 28}
+
+// issuingDistributionPoint mirrors the ASN.1 structure of RFC 5280 5.2.5.
+type issuingDistributionPoint struct {
+	DistributionPoint          distributionPointName `asn1:"optional,tag:0"`
+	OnlyContainsUserCerts      bool                  `asn1:"optional,tag:1"`
+	OnlyContainsCACerts        bool                  `asn1:"optional,tag:2"`
+	OnlySomeReasons            asn1.BitString        `asn1:"optional,tag:3"`
+	IndirectCRL                bool                  `asn1:"optional,tag:4"`
+	OnlyContainsAttributeCerts bool                  `asn1:"optional,tag:5"`
+}
+
+// distributionPointName is the CHOICE inside an issuing distribution point:
+// a fullName (GeneralNames) or a name relative to the CRL issuer. Only the
+// fullName form is supported.
+type distributionPointName struct {
+	FullName     []asn1.RawValue `asn1:"optional,tag:0"`
+	RelativeName asn1.RawValue   `asn1:"optional,tag:1"`
+}
+
+// parseIDP parses an issuing distribution point extension and returns the
+// distribution point URIs it names. An IDP that narrows the CRL in a way
+// crlgate does not implement is rejected: any certificate covered by such a
+// CRL could escape or be falsely rejected, so the CRL is treated as unusable
+// (fail closed).
+func parseIDP(ext pkix.Extension) ([]string, error) {
+	var idp issuingDistributionPoint
+	if rest, err := asn1.Unmarshal(ext.Value, &idp); err != nil {
+		return nil, fmt.Errorf("malformed issuing distribution point: %v", err)
+	} else if len(rest) > 0 {
+		return nil, fmt.Errorf("malformed issuing distribution point: %d trailing bytes", len(rest))
+	}
+	if idp.OnlyContainsUserCerts || idp.OnlyContainsCACerts || idp.OnlyContainsAttributeCerts {
+		return nil, errors.New("issuing distribution point limited to a subset of certificates")
+	}
+	if idp.OnlySomeReasons.BitLength != 0 {
+		return nil, errors.New("issuing distribution point limited to some revocation reasons")
+	}
+	if idp.IndirectCRL {
+		return nil, errors.New("indirect issuing distribution point")
+	}
+	if len(idp.DistributionPoint.RelativeName.FullBytes) > 0 {
+		return nil, errors.New("issuing distribution point relative to the CRL issuer")
+	}
+	var uris []string
+	for _, name := range idp.DistributionPoint.FullName {
+		// GeneralName is a CHOICE of context tags 0..8; only the URI form
+		// (tag 6, an IMPLICIT IA5 string — the value's content is the
+		// string) is consulted.
+		if name.Tag != 6 {
+			continue
+		}
+		for _, b := range name.Bytes {
+			if b > 0x7f {
+				return nil, errors.New("distribution point URI is not IA5")
+			}
+		}
+		if uri := string(name.Bytes); uri != "" {
+			uris = append(uris, uri)
+		}
+	}
+	if len(uris) == 0 {
+		return nil, errors.New("issuing distribution point without a supported fullName URI")
+	}
+	return uris, nil
+}
+
+func parseCRL(raw []byte) (*x509.RevocationList, []string, error) {
 	der := raw
 	if block, _ := pem.Decode(raw); block != nil {
 		if block.Type != "X509 CRL" {
-			return nil, fmt.Errorf("PEM block is %q, want \"X509 CRL\"", block.Type)
+			return nil, nil, fmt.Errorf("PEM block is %q, want \"X509 CRL\"", block.Type)
 		}
 		der = block.Bytes
 	}
 	list, err := x509.ParseRevocationList(der)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	// Critical extensions can narrow what a CRL covers (delta CRLs, issuing
-	// distribution points, entries of other issuers), and none is supported.
+	// Critical extensions can narrow what a CRL covers (delta CRLs, entry
+	// extensions of other issuers), and none is supported. The issuing
+	// distribution point is the one narrowing extension crlgate implements:
+	// when its shape is supported, coverage is restricted to certificates
+	// whose own distribution points intersect it; otherwise the CRL is
+	// unusable.
+	var idpURIs []string
 	for _, ext := range list.Extensions {
+		if ext.Id.Equal(oidExtensionIssuingDistributionPoint) {
+			uris, err := parseIDP(ext)
+			if err != nil {
+				return nil, nil, fmt.Errorf("unsupported issuing distribution point: %v", err)
+			}
+			idpURIs = uris
+			continue
+		}
 		if ext.Critical {
-			return nil, fmt.Errorf("unsupported critical extension %v", ext.Id)
+			return nil, nil, fmt.Errorf("unsupported critical extension %v", ext.Id)
 		}
 	}
 	for _, entry := range list.RevokedCertificateEntries {
 		for _, ext := range entry.Extensions {
 			if ext.Critical {
-				return nil, fmt.Errorf("unsupported critical extension %v in the entry for serial %s",
+				return nil, nil, fmt.Errorf("unsupported critical extension %v in the entry for serial %s",
 					ext.Id, entry.SerialNumber.Text(16))
 			}
 		}
 	}
-	return list, nil
+	return list, idpURIs, nil
 }
 
 // Interface guards

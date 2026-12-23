@@ -111,6 +111,21 @@ func (ca *testCA) issueSerial(t *testing.T, cn string, serial *big.Int) *x509.Ce
 	}, ca.cert, key.Public(), ca.key)
 }
 
+// issueCDP issues a leaf whose CRL distribution points name cdp.
+func (ca *testCA) issueCDP(t *testing.T, cn, cdp string) *x509.Certificate {
+	t.Helper()
+	key := newKey(t)
+	return create(t, &x509.Certificate{
+		SerialNumber:          randomSerial(t),
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		CRLDistributionPoints: []string{cdp},
+	}, ca.cert, key.Public(), ca.key)
+}
+
 var crlNumber int64
 
 // crl returns a DER CRL by ca listing revoked.
@@ -140,6 +155,39 @@ func (ca *testCA) signCRL(t *testing.T, template *x509.RevocationList) []byte {
 		t.Fatal(err)
 	}
 	return der
+}
+
+// idpExtension returns a critical issuing distribution point extension whose
+// fullName lists uris — the shape step-ca emits for a CRL with idpURL set.
+func idpExtension(t *testing.T, uris ...string) pkix.Extension {
+	t.Helper()
+	names := make([]asn1.RawValue, 0, len(uris))
+	for _, uri := range uris {
+		names = append(names, asn1.RawValue{Class: 2, Tag: 6, Bytes: []byte(uri)})
+	}
+	der, err := asn1.Marshal(issuingDistributionPoint{
+		DistributionPoint: distributionPointName{FullName: names},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pkix.Extension{Id: oidExtensionIssuingDistributionPoint, Critical: true, Value: der}
+}
+
+// idpCRL returns a DER CRL by ca listing revoked and carrying a critical
+// issuing distribution point naming uris.
+func (ca *testCA) idpCRL(t *testing.T, uris []string, revoked ...*x509.Certificate) []byte {
+	t.Helper()
+	var entries []x509.RevocationListEntry
+	for _, cert := range revoked {
+		entries = append(entries, x509.RevocationListEntry{SerialNumber: cert.SerialNumber, RevocationTime: time.Now()})
+	}
+	return ca.signCRL(t, &x509.RevocationList{
+		ThisUpdate:                time.Now().Add(-time.Hour),
+		NextUpdate:                time.Now().Add(time.Hour),
+		RevokedCertificateEntries: entries,
+		ExtraExtensions:           []pkix.Extension{idpExtension(t, uris...)},
+	})
 }
 
 func (ca *testCA) writeCRL(t *testing.T, path string, revoked ...*x509.Certificate) {
@@ -383,10 +431,6 @@ func TestRejectsUnsupportedCriticalExtensions(t *testing.T) {
 			Id: asn1.ObjectIdentifier{2, 5, 29, 27}, Critical: true,
 			Value: []byte{0x02, 0x01, 0x01}, // base CRL number 1
 		}}}},
-		{"CA certificates only", x509.RevocationList{ExtraExtensions: []pkix.Extension{{
-			Id: asn1.ObjectIdentifier{2, 5, 29, 28}, Critical: true,
-			Value: []byte{0x30, 0x03, 0x82, 0x01, 0xff}, // issuing distribution point, onlyContainsCACerts
-		}}}},
 		{"entry of another issuer", x509.RevocationList{RevokedCertificateEntries: []x509.RevocationListEntry{{
 			SerialNumber: big.NewInt(1), RevocationTime: time.Now(),
 			ExtraExtensions: []pkix.Extension{{
@@ -405,6 +449,77 @@ func TestRejectsUnsupportedCriticalExtensions(t *testing.T) {
 		Id: asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 99999, 1}, Value: []byte{0x05, 0x00},
 	}}}))
 	expect(t, v, chain, "")
+}
+
+// A CRL carrying an issuing distribution point covers only certificates
+// whose own CRL distribution points intersect it (RFC 5280 6.3.3(b), the
+// check CryptoAPI enforces) — step-ca CRLs carry exactly this extension.
+func TestIssuingDistributionPoint(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "crl.crl")
+	ca := newCA(t, "client CA", nil)
+	alice := ca.issueCDP(t, "alice", "https://crl.example/client-crl")
+	bob := ca.issueCDP(t, "bob", "https://crl.example/client-crl")
+	write(t, path, ca.idpCRL(t, []string{"https://crl.example/client-crl"}))
+	v := provision(t, path)
+
+	expect(t, v, chains(t, alice, []*testCA{ca}), "")
+
+	write(t, path, ca.idpCRL(t, []string{"https://crl.example/client-crl"}, alice))
+	expect(t, v, chains(t, alice, []*testCA{ca}), "is revoked")
+	expect(t, v, chains(t, bob, []*testCA{ca}), "")
+}
+
+// Without the intersection the CRL does not cover the certificate — a cert
+// without a distribution point, or with a different one, fails closed.
+func TestIssuingDistributionPointRequiresIntersection(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "crl.crl")
+	ca := newCA(t, "client CA", nil)
+	plain := ca.issue(t, "plain")
+	other := ca.issueCDP(t, "other", "https://elsewhere.example/crl")
+	write(t, path, ca.idpCRL(t, []string{"https://crl.example/client-crl"}))
+	v := provision(t, path)
+
+	expect(t, v, chains(t, plain, []*testCA{ca}), "issuing distribution point")
+	expect(t, v, chains(t, other, []*testCA{ca}), "issuing distribution point")
+}
+
+// An IDP that narrows coverage beyond a plain distribution point is not
+// implemented — such a CRL could escape or falsely reject certificates, so
+// it is treated as unusable.
+func TestRejectsUnsupportedIssuingDistributionPoints(t *testing.T) {
+	ca := newCA(t, "client CA", nil)
+	for _, tc := range []struct {
+		name string
+		idp  []byte
+	}{
+		{"CA certificates only", []byte{0x30, 0x03, 0x82, 0x01, 0xff}},
+		{"some revocation reasons", mustMarshalIDP(t, issuingDistributionPoint{OnlySomeReasons: asn1.BitString{Bytes: []byte{0x40}, BitLength: 7}})},
+		{"indirect CRL", mustMarshalIDP(t, issuingDistributionPoint{IndirectCRL: true})},
+		{"relative to the CRL issuer", mustMarshalIDP(t, issuingDistributionPoint{DistributionPoint: distributionPointName{RelativeName: asn1.RawValue{Class: 2, Tag: 1, Bytes: []byte{0x30, 0x00}}}})},
+		{"no distribution point", mustMarshalIDP(t, issuingDistributionPoint{})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "crl.crl")
+			alice := ca.issueCDP(t, "alice", "https://crl.example/client-crl")
+			write(t, path, ca.signCRL(t, &x509.RevocationList{
+				ThisUpdate:      time.Now().Add(-time.Hour),
+				NextUpdate:      time.Now().Add(time.Hour),
+				ExtraExtensions: []pkix.Extension{{Id: oidExtensionIssuingDistributionPoint, Critical: true, Value: tc.idp}},
+			}))
+			v := provision(t, path)
+			expect(t, v, chains(t, alice, []*testCA{ca}), "unsupported issuing distribution point")
+		})
+	}
+}
+
+func mustMarshalIDP(t *testing.T, idp issuingDistributionPoint) []byte {
+	t.Helper()
+	der, err := asn1.Marshal(idp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return der
 }
 
 // A trust anchor isn't subject to revocation, so with an intermediate trusted
